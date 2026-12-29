@@ -42,7 +42,7 @@ small{color:var(--dim)}
 <div>
 <section>
 <div class="row" style="margin:0"><input type="text" id="name" aria-label="Session name"><button id="delS">Delete session</button></div>
-<div class="row"><label class="file">Import beat<input type="file" id="file" accept="audio/*" hidden></label><span id="beatName"></span></div>
+<div class="row"><label class="file">Import beat<input type="file" id="file" accept="audio/*" hidden></label><button id="playBeat">Play beat</button><span id="beatName"></span></div>
 <div class="row"><label style="flex:1">Start from <span id="posT">0:00</span><input type="range" id="pos" min="0" max="0" step="0.1" value="0"></label><label style="flex:1">Beat volume<input type="range" id="bvol" min="0" max="1.5" step="0.05" value="0.8"></label></div>
 </section>
 <section>
@@ -121,7 +121,8 @@ async function toggle(){
   if(recorder){if(recorder.state==='recording')recorder.stop();return}
   if(busy)return;busy=true;
   try{
-    AC();stopAll();
+    await AC().resume();stopAll();
+    if(cur.beat&&!beat)beat=await decode(cur.beat);
     const id=$('mic').value;
     stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id?{exact:id}:undefined,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     listMics();
@@ -135,7 +136,7 @@ async function toggle(){
     recorder.onstart=()=>{
       t0=ctx.currentTime;start=t0+.15;
       if(beat)source(beat,cur.bvol,start,at);
-      say('Recording');$('rec').textContent='Stop';$('rec').className='live';
+      say(beat?'Recording with the beat playing':'Recording without a beat. Import one to hear it while you sing.');$('rec').textContent='Stop';$('rec').className='live';
       const tick=()=>{an.getFloatTimeDomainData(data);const p=data.reduce((m,v)=>Math.max(m,Math.abs(v)),0);
         $('meter').firstElementChild.style.width=Math.min(100,p*100)+'%';
         $('meter').firstElementChild.style.background=p>.95?'var(--rec)':'var(--go)';
@@ -205,6 +206,7 @@ $('pos').oninput=()=>$('posT').textContent=fmt($('pos').value);
 $('bvol').oninput=()=>{cur.bvol=+$('bvol').value;playing.length&&beat&&playing[0].s.buffer===beat&&(playing[0].g.gain.value=cur.bvol)};
 $('bvol').onchange=save;
 $('rec').onclick=toggle;
+$('playBeat').onclick=()=>{if(recorder||busy)return;if(!beat)return say('Import a beat first.');stopAll();AC();source(beat,cur.bvol,0,+$('pos').value);say('Playing the beat. Press Stop playback to end.')};
 $('stop').onclick=()=>{if(!recorder)stopAll()};
 $('mix').onclick=mixDown;
 document.onkeydown=e=>{if(e.code==='KeyR'&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&e.target.type!=='text')toggle()};

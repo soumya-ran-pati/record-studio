@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vocal Booth</title>
+<style>
+:root{--bg:#1c1530;--panel:#291f45;--line:#463772;--ink:#f3eefc;--dim:#ab9fd0;--rec:#ff5d73;--go:#ffc857}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Trebuchet MS",system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:20px;display:grid;grid-template-columns:220px 1fr;gap:20px}
+h1{grid-column:1/-1;margin:0;font-size:2rem}
+h2{font-size:1rem;margin:0 0 10px}
+section{background:var(--panel);border-radius:14px;padding:16px;margin-bottom:14px}
+button,select,input[type=text],.file{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--go)}
+input[type=range]{accent-color:var(--go);width:100%}
+input[type=checkbox]{accent-color:var(--go)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+#list button{display:block;width:100%;text-align:left;margin-top:6px}
+#list button.on{border-color:var(--go);color:var(--go)}
+#rec{width:96px;height:96px;border-radius:50%;background:var(--rec);border:8px solid var(--line);color:#1c1530;font-weight:bold}
+#rec.live{border-radius:24px;background:var(--ink)}
+#meter{height:10px;background:var(--bg);border-radius:5px;overflow:hidden;flex:1;min-width:140px}
+#meter i{display:block;height:100%;width:0;background:var(--go)}
+.take{border-top:1px solid var(--line);padding:12px 0}
+.take label{flex:1;min-width:150px;color:var(--dim)}
+#msg{color:var(--go);min-height:1.5em;grid-column:1/-1;margin:0}
+small{color:var(--dim)}
+@media(max-width:640px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>Vocal Booth</h1>
+<p id="msg" role="status"></p>
+<aside><section>
+<h2>Sessions</h2>
+<button id="new">New session</button>
+<div id="list"></div>
+</section></aside>
+<div>
+<section>
+<div class="row" style="margin:0"><input type="text" id="name" aria-label="Session name"><button id="delS">Delete session</button></div>
+<div class="row"><label class="file">Import beat<input type="file" id="file" accept="audio/*" hidden></label><span id="beatName"></span></div>
+<div class="row"><label style="flex:1">Start from <span id="posT">0:00</span><input type="range" id="pos" min="0" max="0" step="0.1" value="0"></label><label style="flex:1">Beat volume<input type="range" id="bvol" min="0" max="1.5" step="0.05" value="0.8"></label></div>
+</section>
+<section>
+<div class="row" style="margin:0"><button id="rec">Record</button>
+<div style="flex:1">
+<div class="row" style="margin:0"><div id="meter"><i></i></div><b id="time">0:00</b></div>
+<div class="row"><select id="mic" aria-label="Microphone"><option value="">Default mic</option></select>
+<label><input type="checkbox" id="count" checked> 3 second count-in</label>
+<label><input type="checkbox" id="mon"> Hear myself</label></div>
+</div></div>
+<small>Wear headphones so the beat stays out of your vocal. Press R to record or stop.</small>
+</section>
+<section>
+<h2>Takes</h2>
+<div id="takes"></div>
+<div class="row"><button id="mix">Download mix (WAV)</button><button id="stop">Stop playback</button></div>
+</section>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let ctx,db,sessions=[],cur,beat=null,playing=[],recorder=null,stream,raf,busy=false;
+const cache=new Map();
+const say=t=>$('msg').textContent=t;
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+const AC=()=>{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();return ctx};
+const decode=async b=>{if(!cache.has(b))cache.set(b,await AC().decodeAudioData(await b.arrayBuffer()));return cache.get(b)};
+
+function idb(mode,fn){return new Promise((ok,no)=>{const t=db.transaction('s',mode),r=fn(t.objectStore('s'));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)})}
+async function save(){if(!db)return;try{await idb('readwrite',s=>s.put(cur))}catch(e){say('Could not save. Storage may be full: download your takes and delete old sessions.')}}
+
+function newSession(){cur={id:Date.now(),name:'Session '+(sessions.length+1),beat:null,beatName:'',bvol:.8,takes:[]};sessions.unshift(cur);save();open(cur)}
+async function open(s){
+  if(recorder||busy)return;
+  stopAll();cur=s;beat=null;cache.clear();
+  $('name').value=s.name;$('bvol').value=s.bvol;$('beatName').textContent=s.beatName||'No beat yet';
+  $('pos').value=0;$('pos').max=0;$('posT').textContent='0:00';
+  drawList();drawTakes();
+  if(s.beat){try{const b=await decode(s.beat);if(cur===s){beat=b;$('pos').max=b.duration}}catch(e){say('Could not read the beat. Import it again.')}}
+}
+function drawList(){$('list').innerHTML='';sessions.forEach(s=>{const b=document.createElement('button');b.textContent=s.name;if(s===cur)b.className='on';b.onclick=()=>open(s);$('list').append(b)})}
+
+function source(buf,vol,when,offset){
+  const s=ctx.createBufferSource(),g=ctx.createGain();s.buffer=buf;g.gain.value=vol;s.connect(g).connect(ctx.destination);
+  s.start(when,offset);playing.push({s,g});return g;
+}
+function stopAll(){playing.forEach(p=>{try{p.s.stop()}catch(e){}});playing=[]}
+
+// Where a take sits: "at" is its place on the beat, "skip" trims the start of the recording
+const timing=t=>{const skip=t.skip+t.nudge/1000;return{offset:Math.max(0,skip),delay:Math.max(0,-skip)}};
+
+async function play(t){
+  stopAll();AC();const v=await decode(t.blob),x=timing(t),now=ctx.currentTime+.1;
+  if(beat)source(beat,cur.bvol,now,t.at);
+  source(v,t.vol,now+x.delay,x.offset);
+}
+
+function drawTakes(){
+  const box=$('takes');box.innerHTML=cur.takes.length?'':'<small>No takes yet. Press Record to lay your first one.</small>';
+  cur.takes.forEach((t,i)=>{
+    const d=document.createElement('div');d.className='take';
+    d.innerHTML=`<div class="row" style="margin:0"><b></b><small>at ${fmt(t.at)}</small><label style="flex:0"><input type="checkbox" data-k="on"> In mix</label><button data-a="play">Play</button><button data-a="dl">Download vocal</button><button data-a="del">Delete</button></div><div class="row"><label>Volume<input type="range" data-k="vol" min="0" max="2" step="0.05"></label><label>Timing (right = earlier)<input type="range" data-k="nudge" min="-300" max="300" step="5"> <span></span></label></div>`;
+    d.querySelector('b').textContent='Take '+t.n;
+    const ms=d.querySelector('span');ms.textContent=t.nudge+' ms';
+    d.querySelectorAll('[data-k]').forEach(el=>{const k=el.dataset.k;
+      if(k==='on')el.checked=t.on;else el.value=t[k];
+      el.onchange=()=>{t[k]=k==='on'?el.checked:+el.value;ms.textContent=t.nudge+' ms';save()}});
+    d.querySelector('[data-a=play]').onclick=()=>play(t);
+    d.querySelector('[data-a=dl]').onclick=async()=>download(wav(await decode(t.blob)),cur.name+' take '+t.n);
+    d.querySelector('[data-a=del]').onclick=()=>{if(confirm('Delete take '+t.n+'?')){cur.takes.splice(i,1);save();drawTakes()}};
+    box.append(d);
+  });
+}
+
+async function toggle(){
+  if(recorder){if(recorder.state==='recording')recorder.stop();return}
+  if(busy)return;busy=true;
+  try{
+    AC();stopAll();
+    const id=$('mic').value;
+    stream=await navigator.mediaDevices.getUserMedia({audio:{deviceId:id?{exact:id}:undefined,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    listMics();
+    const src=ctx.createMediaStreamSource(stream),an=ctx.createAnalyser(),mg=ctx.createGain(),data=new Float32Array(1024);
+    an.fftSize=1024;mg.gain.value=$('mon').checked?1:0;src.connect(an);src.connect(mg).connect(ctx.destination);
+    $('mon').onchange=()=>mg.gain.value=$('mon').checked?1:0;
+    if($('count').checked){for(let n=3;n;n--){say('Recording in '+n);await new Promise(r=>setTimeout(r,1000))}}
+    const chunks=[],at=beat?+$('pos').value:0;let t0,start;
+    recorder=new MediaRecorder(stream);
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstart=()=>{
+      t0=ctx.currentTime;start=t0+.15;
+      if(beat)source(beat,cur.bvol,start,at);
+      say('Recording');$('rec').textContent='Stop';$('rec').className='live';
+      const tick=()=>{an.getFloatTimeDomainData(data);const p=data.reduce((m,v)=>Math.max(m,Math.abs(v)),0);
+        $('meter').firstElementChild.style.width=Math.min(100,p*100)+'%';
+        $('meter').firstElementChild.style.background=p>.95?'var(--rec)':'var(--go)';
+        $('time').textContent=fmt(Math.max(0,ctx.currentTime-start));raf=requestAnimationFrame(tick)};tick();
+    };
+    recorder.onstop=async()=>{
+      cancelAnimationFrame(raf);stopAll();stream.getTracks().forEach(t=>t.stop());src.disconnect();
+      const blob=new Blob(chunks,{type:recorder.mimeType});recorder=null;
+      $('rec').textContent='Record';$('rec').className='';$('meter').firstElementChild.style.width=0;
+      const latency=beat?(ctx.outputLatency||0)+(ctx.baseLatency||0):0;
+      const n=cur.takes.reduce((m,t)=>Math.max(m,t.n),0)+1;
+      cur.takes.push({n,blob,at,skip:start-t0+latency,nudge:0,vol:1,on:n===1});
+      say('Take '+n+' saved');drawTakes();await save();
+    };
+    recorder.start();
+  }catch(e){
+    recorder=null;stream&&stream.getTracks().forEach(t=>t.stop());
+    say('Microphone did not start. Allow mic access, and open this file in Chrome, Edge or Firefox.');
+  }finally{busy=false}
+}
+
+async function listMics(){
+  const d=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput'&&x.deviceId),sel=$('mic'),v=sel.value;
+  sel.innerHTML='<option value="">Default mic</option>';d.forEach(x=>sel.add(new Option(x.label||'Mic',x.deviceId)));sel.value=v;
+}
+
+async function mixDown(){
+  const on=cur.takes.filter(t=>t.on);
+  if(!on.length)return say('Tick "In mix" on at least one take.');
+  say('Building your mix');
+  const vs=await Promise.all(on.map(t=>decode(t.blob))),rate=ctx.sampleRate;
+  const len=Math.max(beat?beat.duration:0,...on.map((t,i)=>t.at+timing(t).delay+vs[i].duration-timing(t).offset));
+  const o=new OfflineAudioContext(2,Math.ceil(len*rate),rate);
+  const add=(buf,vol,when,off)=>{const s=o.createBufferSource(),g=o.createGain();s.buffer=buf;g.gain.value=vol;s.connect(g).connect(o.destination);s.start(when,off)};
+  if(beat)add(beat,cur.bvol,0,0);
+  on.forEach((t,i)=>add(vs[i],t.vol,t.at+timing(t).delay,timing(t).offset));
+  const out=await o.startRendering();
+  let peak=0;for(let c=0;c<2;c++)for(const v of out.getChannelData(c))peak=Math.max(peak,Math.abs(v));
+  if(peak>1)for(let c=0;c<2;c++){const d=out.getChannelData(c);for(let i=0;i<d.length;i++)d[i]/=peak}
+  download(wav(out),cur.name+' mix');say('Mix downloaded');
+}
+
+function wav(b){
+  const ch=b.numberOfChannels,size=b.length*ch*2,v=new DataView(new ArrayBuffer(44+size));
+  const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,36+size,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,ch,true);
+  v.setUint32(24,b.sampleRate,true);v.setUint32(28,b.sampleRate*ch*2,true);v.setUint16(32,ch*2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,size,true);
+  const d=[...Array(ch)].map((_,c)=>b.getChannelData(c));let o=44;
+  for(let i=0;i<b.length;i++)for(let c=0;c<ch;c++,o+=2)v.setInt16(o,Math.max(-1,Math.min(1,d[c][i]))*32767,true);
+  return new Blob([v],{type:'audio/wav'});
+}
+function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name+'.wav';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+
+$('new').onclick=()=>{if(!recorder&&!busy)newSession()};
+$('name').onchange=()=>{cur.name=$('name').value||'Untitled';save();drawList()};
+$('delS').onclick=async()=>{
+  if(recorder||busy||!confirm('Delete "'+cur.name+'" and all its takes?'))return;
+  if(db)await idb('readwrite',s=>s.delete(cur.id));
+  sessions=sessions.filter(s=>s!==cur);sessions.length?open(sessions[0]):newSession();
+};
+$('file').onchange=async e=>{
+  const f=e.target.files[0],s=cur;e.target.value='';if(!f||recorder||busy)return;
+  try{const b=await decode(f);if(cur!==s)return;beat=b;s.beat=f;s.beatName=f.name;$('beatName').textContent=f.name;$('pos').max=b.duration;$('pos').value=0;$('posT').textContent='0:00';save();say('Beat imported')}
+  catch(x){say('That file could not be read. Try an MP3 or WAV.')}
+};
+$('pos').oninput=()=>$('posT').textContent=fmt($('pos').value);
+$('bvol').oninput=()=>{cur.bvol=+$('bvol').value;playing.length&&beat&&playing[0].s.buffer===beat&&(playing[0].g.gain.value=cur.bvol)};
+$('bvol').onchange=save;
+$('rec').onclick=toggle;
+$('stop').onclick=()=>{if(!recorder)stopAll()};
+$('mix').onclick=mixDown;
+document.onkeydown=e=>{if(e.code==='KeyR'&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&e.target.type!=='text')toggle()};
+
+(async()=>{
+  try{
+    db=await new Promise((ok,no)=>{const r=indexedDB.open('vocal-booth',1);r.onupgradeneeded=()=>r.result.createObjectStore('s',{keyPath:'id'});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+    sessions=(await idb('readonly',s=>s.getAll())).sort((a,b)=>b.id-a.id);
+  }catch(e){say('This browser is not saving sessions. Download your takes before closing.')}
+  sessions.length?open(sessions[0]):newSession();
+})();
+</script>
+</body>
+</html>
